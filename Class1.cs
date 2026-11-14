@@ -73,7 +73,8 @@ public partial class SendGameStatusPlugin : IPlugin
             EndpointPattern.Wildcard("/umamusume/single_mode*/load"),
             resp => AnalyzeGameEnd(
                 resp.data?.single_mode_load_common?.chara_info,
-                resp.data?.single_mode_load_common?.unchecked_event_array));
+                resp.data?.single_mode_load_common?.unchecked_event_array,
+                isLoad: true));
 
         // 事件选项数观察：请求侧没有选项数，只有响应侧的
         // unchecked_event_array[].event_contents_info.choice_array.Length 能区分

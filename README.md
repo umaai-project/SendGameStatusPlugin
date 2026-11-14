@@ -37,7 +37,15 @@ JSON 写入 `PluginData/SendGameStatusPlugin/`：`thisTurn.json` 保存最近一
 
 两个 Rust 消费端的终局帧结构没有 `deny_unknown_fields`，这两个顶层字段会被 serde 静默忽略；记录器以**原文**落盘 `game<育成ID>_final.json` 并打包，因此动作数据自动进入局包，未来复盘直接从顶层读 `actions`。`umaai-rs-ref` 的 `on_final` 目前只接纳 `scenarioId=14`，其他剧本的帧仍留在插件目录，是否放宽属消费端调整范围。
 
-注意：上面的归档链路以「消费端已把白名单同步为 `game<育成ID>_finalScore.json`」为前提。本轮**只改插件端**，消费端尚未同步（见 `URA_Plugins/handoff-2026-11-06.md` §7.4），在此之前终局帧不会被 AI 引擎接收、也不会进局包；真机验证请直接检查插件目录下的 `game<育成ID>_finalScore.json`。
+消费端已同步白名单（引擎 `35ba2d5`，认 `game<育成ID>_finalScore.json`）；本插件现在也自行打包，不再依赖外部记录器。
+
+### 复盘数据面（2026-11-14）
+
+- **终局帧新增 `review` 子对象**：`schema / startTurn / endTurn / midEntry / frameCount / missingTurns / firstCapturedAt / lastCapturedAt / loads / pluginVersion / ai`。终局时枚举本局回合帧派生，不单独成文件。
+- **AI 在场标记**：读取同目录的 `game<育成ID>_ai-decision.json`（由 `matsuri-cli online` 在 T77 帧写入，只含最终状态：`firstTurn / lastTurn / expected / rank / mode`），存在则写入 `review.ai`；不存在表示“无 AI 标记”。
+- **局包**：终局帧落盘后打包 `game<育成ID>.zip`（与帧同目录、**扁平**，不建 `records/`；条目 = 本局回合帧 + 终局帧 + ai-decision，**不含** `thisTurn.json`）。zip 已存在则跳过（同一局只归档一次）；旧 `records/game<id>.zip` 只读兼容。
+- **清理**：打包成功后删除本局 `game<育成ID>_turn*.json` 与 `ai-decision`，保留 `thisTurn.json` 与终局帧（引擎 `FileChannel` 只消费这两个）。
+- **兼容**：Rust 消费端终局帧结构没有 `deny_unknown_fields`，`review` 段会被旧消费端静默忽略。
 
 插件没有可配置项，也不连接、检测或启动 AI 进程。AI 未运行或未读取这些文件时，插件仍会生成 JSON，但不会产生 AI 计算或回传结果。
 

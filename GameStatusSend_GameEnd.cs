@@ -31,6 +31,9 @@ public class GameEndPayload
     public int actionSchemaVersion;
     // 数组下标即到达顺序；元素为 turn/endpoint + 请求 DTO 字段按协议原名展平。
     public List<Dictionary<string, object?>> actions = [];
+
+    // 局级摘要（局边界 / 完整性 / 版本）；旧 AI 忽略该段，复盘工具消费。
+    public object? review;
 }
 
 /// <summary>
@@ -80,7 +83,20 @@ public class GameStatusSend_GameEnd
         };
     }
 
-    public void doSend() => GameStatusOutput.WriteFinalScore(payload, payload.single_mode_chara_id);
+    /// <summary>
+    /// 写终局帧 → 归档局包 → 清理散帧。
+    /// 归档成功才删回合帧（保留 `thisTurn.json` 与终局帧）；zip 已存在则由
+    /// <see cref="GameStatusOutput.PackGame"/> 跳过，不重打也不清理。
+    /// </summary>
+    public void doSend()
+    {
+        var charaId = payload.single_mode_chara_id;
+        if (GameStatusOutput.BuildReview(charaId, payload.turn, LoadLog.Snapshot(charaId)) is { } review)
+            payload.review = review;
+        GameStatusOutput.WriteFinalScore(payload, charaId);
+        if (GameStatusOutput.PackGame(charaId))
+            GameStatusOutput.CleanupFrames(charaId);
+    }
 }
 
 public partial class SendGameStatusPlugin
@@ -96,12 +112,20 @@ public partial class SendGameStatusPlugin
     /// 终局帧判据：育成结束态（<c>state</c> 为 2 或 3）且无待处理事件。
     /// 该帧已含全部结局事件与末回合比赛奖励。
     /// </summary>
-    ValueTask AnalyzeGameEnd(SingleModeChara? charaInfo, SingleModeEventInfo[]? uncheckedEvents)
+    ValueTask AnalyzeGameEnd(
+        SingleModeChara? charaInfo,
+        SingleModeEventInfo[]? uncheckedEvents,
+        bool isLoad = false)
     {
         // 响应帧带育成 ID，用来给内存动作表定归属；换局时清掉上一局未落盘的动作。
         // 必须先切局再观察：否则中途 load 的新局会在清空时把刚写入的选项数一并丢掉。
         if (charaInfo is not null)
+        {
             ActionLog.ObserveGame(charaInfo.single_mode_chara_id);
+            // 读档时间线：load 响应本身不写回合帧，只记下「回合 + 时间」，供复盘分段。
+            if (isLoad)
+                LoadLog.Record(charaInfo.single_mode_chara_id, charaInfo.turn - 1);
+        }
 
         // 待处理事件列表里的 choice_array 是选项数的唯一可靠来源，顺手喂给动作表。
         ActionLog.ObserveEvents(uncheckedEvents);
@@ -115,6 +139,13 @@ public partial class SendGameStatusPlugin
             if (FinalScoreWritten.Contains(charaInfo.single_mode_chara_id))
                 return ValueTask.CompletedTask;
 
+            // 玩家可能在终局画面反复重载：已归档（zip 在位）就不再重写终局帧、不重打。
+            if (GameStatusOutput.GamePackExists(charaInfo.single_mode_chara_id))
+            {
+                FinalScoreWritten.Add(charaInfo.single_mode_chara_id);
+                return ValueTask.CompletedTask;
+            }
+
             WriteGameEnd(charaInfo);
             FinalScoreWritten.Add(charaInfo.single_mode_chara_id);
         }
@@ -125,6 +156,51 @@ public partial class SendGameStatusPlugin
     [MethodImpl(MethodImplOptions.NoInlining)]
     static void WriteGameEnd(SingleModeChara charaInfo)
         => new GameStatusSend_GameEnd(charaInfo).doSend();
+}
+
+/// <summary>
+/// 读档时间线：进程内按局累积 `(回合, 时间)`，随终局帧的 `review.loads` 落盘。
+/// 读档后同回合帧会以 `_N` 追加，复盘工具靠这条时间线区分新旧时间线。
+/// </summary>
+internal static class LoadLog
+{
+    static readonly object Gate = new();
+    static readonly List<(int turn, long at)> Loads = [];
+    static long CurrentGameId;
+
+    /// <summary>换局时清空上一局时间线；首次见到局号只建立归属</summary>
+    public static void ObserveGame(long charaId)
+    {
+        if (charaId <= 0)
+            return;
+        lock (Gate)
+        {
+            if (CurrentGameId == charaId)
+                return;
+            if (CurrentGameId != 0)
+                Loads.Clear();
+            CurrentGameId = charaId;
+        }
+    }
+
+    /// <summary>记一次读档（`turn` 0 基）</summary>
+    public static void Record(long charaId, int turn)
+    {
+        ObserveGame(charaId);
+        lock (Gate)
+        {
+            if (CurrentGameId != charaId)
+                return;
+            Loads.Add((turn, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
+        }
+    }
+
+    /// <summary>本局读档时间线快照（非本局返回空）</summary>
+    public static List<(int turn, long at)> Snapshot(long charaId)
+    {
+        lock (Gate)
+            return CurrentGameId == charaId ? [.. Loads] : [];
+    }
 }
 
 /// <summary>
