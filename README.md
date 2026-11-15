@@ -43,8 +43,10 @@ JSON 写入 `PluginData/SendGameStatusPlugin/`：`thisTurn.json` 保存最近一
 
 - **终局帧新增 `review` 子对象**：`schema / startTurn / endTurn / midEntry / frameCount / missingTurns / firstCapturedAt / lastCapturedAt / loads / pluginVersion / ai`。终局时枚举本局回合帧派生，不单独成文件。
 - **AI 在场标记**：读取同目录的 `game<育成ID>_ai-decision.json`（由 `matsuri-cli online` 在 T77 帧写入，只含最终状态：`firstTurn / lastTurn / expected / rank / mode`），存在则写入 `review.ai`；不存在表示“无 AI 标记”。
-- **局包**：终局帧落盘后打包 `game<育成ID>.zip`（与帧同目录、**扁平**，不建 `records/`；条目 = 本局回合帧 + 终局帧 + ai-decision，**不含** `thisTurn.json`）。zip 已存在则跳过（同一局只归档一次）；旧 `records/game<id>.zip` 只读兼容。
-- **清理**：打包成功后删除本局 `game<育成ID>_turn*.json` 与 `ai-decision`，保留 `thisTurn.json` 与终局帧（引擎 `FileChannel` 只消费这两个）。
+- **局包**：三种局边界都打包 `game<育成ID>.zip`（与帧同目录、**扁平**，不建 `records/`；条目 = 本局回合帧 + 终局帧 + ai-decision + `pack.json`，**不含** `thisTurn.json`）。已完整归档的局不重打；旧 `records/game<id>.zip` 只读兼容。
+- **局边界**：判定只看局号（`single_mode_chara_id`）是否变化——①正常结束（`state` 为 2/3 且无待选事件）→ `complete:true` / `reason:"normal_end"`；②切局（观测到新的育成 ID）→ 上一局 `complete:false` / `reason:"switched"`；③启动遗留（上一进程留下散帧、且首个活动局不是它）→ `complete:false` / `reason:"stale"`。同一局再次出现＝继续录、不打包；插件退出 / 卸载不打包。
+- **包内 `game<id>_pack.json`**：`schema / charaId / complete / reason / hasFinalFrame / merged / startTurn / endTurn / midEntry / frameCount / entryCount / missingTurns / firstCapturedAt / lastCapturedAt / packedAt / loads / pluginVersion / ai`，回合相关字段按包内实际帧名重算。正常结束的终局帧 `review` 与它同源（省掉 `packedAt / entryCount / merged` 这类打包期字段）。旧包不完整、同一局之后正常打完时并入重建（合并前校验育成 ID）；历史包没有 `pack.json` 视为完整，不重打。
+- **清理**：打包成功后删除本局 `game<育成ID>_turn*.json` 与 `ai-decision`，保留 `thisTurn.json` 与终局帧（引擎 `FileChannel` 只消费这两个）；不完整的局同样清理（那一局已经不会再写帧了）。
 - **兼容**：Rust 消费端终局帧结构没有 `deny_unknown_fields`，`review` 段会被旧消费端静默忽略。
 
 插件没有可配置项，也不连接、检测或启动 AI 进程。AI 未运行或未读取这些文件时，插件仍会生成 JSON，但不会产生 AI 计算或回传结果。

@@ -23,6 +23,8 @@ public partial class SendGameStatusPlugin : IPlugin
     {
         pluginContext = context;
         GameStatusOutput.Configure(Path.Combine("PluginData", "SendGameStatusPlugin"));
+        // 上一进程遗留的散帧先只登记、不打包：等确定「活动局不是它」时才收口。
+        GamePackBoundary.Initialize();
 
         // Legend 维持原 priority=2 注册。
         context.Analyzers.Register<SingleModeLegendCheckEventResponse>(
@@ -76,6 +78,12 @@ public partial class SendGameStatusPlugin : IPlugin
                 resp.data?.single_mode_load_common?.unchecked_event_array,
                 isLoad: true));
 
+        // 开新局：切局最早能观测到的点，用来及时把上一局收口成不完整局包，
+        // 不必等新局第一帧。通用 DTO 对剧本专属的 *_data_set 字段宽容（同 exec_command / continue）。
+        RegisterAnalyzer<SingleModeStartResponse>(
+            EndpointPattern.Wildcard("/umamusume/single_mode*/start"),
+            ObserveStart);
+
         // 事件选项数观察：请求侧没有选项数，只有响应侧的
         // unchecked_event_array[].event_contents_info.choice_array.Length 能区分
         // 「玩家选了第 0 项」与「仅一个选项、客户端自动确认」。
@@ -112,6 +120,21 @@ public partial class SendGameStatusPlugin : IPlugin
             invocation => RecordAction("race_entry",
                 invocation.Payload.single_mode_race_entry_request_common, invocation.Headers.RequestId),
             priority: 2);
+    }
+
+    /// <summary>
+    /// 开新局响应：先把上一局收口（局数变化才打包），再让内存动作表 / 读档表切到新局。
+    /// </summary>
+    static ValueTask ObserveStart(SingleModeStartResponse response)
+    {
+        var charaInfo = response.data?.single_mode_start_common?.chara_info;
+        if (charaInfo is null)
+            return ValueTask.CompletedTask;
+
+        GamePackBoundary.ObserveGame(charaInfo.single_mode_chara_id);
+        ActionLog.ObserveGame(charaInfo.single_mode_chara_id);
+        LoadLog.ObserveGame(charaInfo.single_mode_chara_id);
+        return ValueTask.CompletedTask;
     }
 
     static ValueTask RecordAction(string endpoint, object? common, Guid requestId)

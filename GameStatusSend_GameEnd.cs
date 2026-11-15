@@ -85,16 +85,23 @@ public class GameStatusSend_GameEnd
 
     /// <summary>
     /// 写终局帧 → 归档局包 → 清理散帧。
-    /// 归档成功才删回合帧（保留 `thisTurn.json` 与终局帧）；zip 已存在则由
-    /// <see cref="GameStatusOutput.PackGame"/> 跳过，不重打也不清理。
+    /// 终局帧的 review 与包内 pack.json 同源（complete=true / reason=normal_end）。
+    /// 归档成功才删回合帧（保留 thisTurn.json 与终局帧）；已完整归档的局由
+    /// <see cref="GameStatusOutput.PackGame"/> 跳过，不重打也不清理；
+    /// 旧包不完整（曾被切成不完整包）而这次正常打完时，合并重建为完整包。
     /// </summary>
     public void doSend()
     {
         var charaId = payload.single_mode_chara_id;
-        if (GameStatusOutput.BuildReview(charaId, payload.turn, LoadLog.Snapshot(charaId)) is { } review)
-            payload.review = review;
+        var loads = LoadLog.Snapshot(charaId);
+        var review = GameStatusOutput.BuildReview(
+            charaId, payload.turn, loads, complete: true, GameStatusOutput.ReasonNormalEnd);
+        // 本帧就是终局帧：打包前文件还没落盘，这里显式置 true，避免 review 里出现 false。
+        review.hasFinalFrame = true;
+        payload.review = review;
         GameStatusOutput.WriteFinalScore(payload, charaId);
-        if (GameStatusOutput.PackGame(charaId))
+        if (GameStatusOutput.PackGame(
+                charaId, complete: true, GameStatusOutput.ReasonNormalEnd, loads, review))
             GameStatusOutput.CleanupFrames(charaId);
     }
 }
@@ -121,6 +128,9 @@ public partial class SendGameStatusPlugin
         // 必须先切局再观察：否则中途 load 的新局会在清空时把刚写入的选项数一并丢掉。
         if (charaInfo is not null)
         {
+            // 局边界收口：切局先把上一局打成不完整包，再登记本局。
+            // 必须排在 ActionLog / LoadLog 的 ObserveGame 之前——那里会清掉上一局的读档时间线。
+            GamePackBoundary.ObserveGame(charaInfo.single_mode_chara_id);
             ActionLog.ObserveGame(charaInfo.single_mode_chara_id);
             // 读档时间线：load 响应本身不写回合帧，只记下「回合 + 时间」，供复盘分段。
             if (isLoad)
