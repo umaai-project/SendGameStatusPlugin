@@ -1,7 +1,7 @@
 namespace SendGameStatusPlugin;
 
 /// <summary>
-/// 局边界收口：正常结束、切局、启动遗留三种情况都走 <see cref="GameStatusOutput.PackGame"/>。
+/// 局边界收口：切局与启动遗留走不完整包（game{id}_part.zip）；正常结束由 finish 端点触发完整包。
 /// 判定只看「局数（single_mode_chara_id）是否变化」：
 /// - 同一局再次出现 → 继续录，不打包；
 /// - 观测到不同的局 → 上一局打成不完整包（switched），并兜底扫描上一进程遗留的局（stale）；
@@ -12,20 +12,26 @@ internal static class GamePackBoundary
 {
     static readonly object Gate = new();
 
-    // 启动时目录里「有回合帧、没局包」的局；一旦确认不是活动局就收口。
+    // 启动时目录里「有回合帧、没完整包」的局；一旦确认不是活动局就收口。
     static readonly HashSet<long> LegacyGames = [];
 
     // 当前正在写的局；0 表示尚未观测到（刚启动 / 刚重载）。
-    static long ActiveGameId;
+    static long activeGameId;
+
+    /// <summary>当前活动局；0 表示尚未观测到（finish 响应缺育成 ID 时兜底用）。</summary>
+    public static long ActiveGameId
+    {
+        get { lock (Gate) return activeGameId; }
+    }
 
     /// <summary>插件初始化：登记遗留局，不打包（等确定活动局再收口）</summary>
     public static void Initialize()
     {
         lock (Gate)
         {
-            ActiveGameId = 0;
+            activeGameId = 0;
             LegacyGames.Clear();
-            foreach (var charaId in GameStatusOutput.UnpackedGames())
+            foreach (var charaId in GamePack.UnpackedGames())
                 LegacyGames.Add(charaId);
         }
     }
@@ -45,21 +51,21 @@ internal static class GamePackBoundary
 
         lock (Gate)
         {
-            if (ActiveGameId == charaId)
+            if (activeGameId == charaId)
                 return;
 
-            if (ActiveGameId != 0)
+            if (activeGameId != 0)
             {
                 // 切局：上一局的读档时间线还没被清空，先取快照再收口。
-                previous = ActiveGameId;
+                previous = activeGameId;
                 previousLoads = LoadLog.Snapshot(previous);
-                ActiveGameId = charaId;
+                activeGameId = charaId;
                 sweep = [.. LegacyGames];
                 LegacyGames.Clear();
             }
             else
             {
-                ActiveGameId = charaId;
+                activeGameId = charaId;
                 if (LegacyGames.Remove(charaId))
                     return; // 局数不变：这是上一进程没打完的同一局，继续录。
 
@@ -70,21 +76,21 @@ internal static class GamePackBoundary
         }
 
         if (previous != 0)
-            CloseGame(previous, GameStatusOutput.ReasonSwitched, previousLoads);
+            CloseGame(previous, GamePack.ReasonSwitched, previousLoads);
 
         if (sweep is null)
             return;
         foreach (var charaId_ in sweep)
-            CloseGame(charaId_, GameStatusOutput.ReasonStale, LoadLog.Snapshot(charaId_));
+            CloseGame(charaId_, GamePack.ReasonStale, LoadLog.Snapshot(charaId_));
     }
 
     /// <summary>把一局收口成不完整包并清理散帧；已归档的局直接跳过</summary>
     static void CloseGame(long charaId, string reason, IEnumerable<(int turn, long at)> loads)
     {
-        if (GameStatusOutput.GamePackExists(charaId))
+        if (GamePack.GamePackExists(charaId))
             return;
 
-        if (GameStatusOutput.PackGame(charaId, complete: false, reason, loads))
-            GameStatusOutput.CleanupFrames(charaId);
+        if (GamePack.PackGame(charaId, complete: false, reason, loads))
+            GamePack.CleanupFrames(charaId);
     }
 }

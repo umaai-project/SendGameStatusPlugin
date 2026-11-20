@@ -84,25 +84,20 @@ public class GameStatusSend_GameEnd
     }
 
     /// <summary>
-    /// 写终局帧 → 归档局包 → 清理散帧。
-    /// 终局帧的 review 与包内 pack.json 同源（complete=true / reason=normal_end）。
-    /// 归档成功才删回合帧（保留 thisTurn.json 与终局帧）；已完整归档的局由
-    /// <see cref="GameStatusOutput.PackGame"/> 跳过，不重打也不清理；
-    /// 旧包不完整（曾被切成不完整包）而这次正常打完时，合并重建为完整包。
+    /// 只写终局帧（game{id}_finalScore.json）；局包在 finish 端点统一收口
+    /// （见 <see cref="SendGameStatusPlugin.AnalyzeFinish"/>），届时 SkillTips 的
+    /// 技能建议交接文件已写入，随包收录。终局帧的 review 仍内嵌局级摘要。
     /// </summary>
     public void doSend()
     {
         var charaId = payload.single_mode_chara_id;
         var loads = LoadLog.Snapshot(charaId);
-        var review = GameStatusOutput.BuildReview(
-            charaId, payload.turn, loads, complete: true, GameStatusOutput.ReasonNormalEnd);
-        // 本帧就是终局帧：打包前文件还没落盘，这里显式置 true，避免 review 里出现 false。
+        var review = GamePack.BuildReview(
+            charaId, payload.turn, loads, complete: true, GamePack.ReasonNormalEnd);
+        // 本帧就是终局帧：文件还没落盘，这里显式置 true，避免 review 里出现 false。
         review.hasFinalFrame = true;
         payload.review = review;
         GameStatusOutput.WriteFinalScore(payload, charaId);
-        if (GameStatusOutput.PackGame(
-                charaId, complete: true, GameStatusOutput.ReasonNormalEnd, loads, review))
-            GameStatusOutput.CleanupFrames(charaId);
     }
 }
 
@@ -150,7 +145,7 @@ public partial class SendGameStatusPlugin
                 return ValueTask.CompletedTask;
 
             // 玩家可能在终局画面反复重载：已归档（zip 在位）就不再重写终局帧、不重打。
-            if (GameStatusOutput.GamePackExists(charaInfo.single_mode_chara_id))
+            if (GamePack.GamePackExists(charaInfo.single_mode_chara_id))
             {
                 FinalScoreWritten.Add(charaInfo.single_mode_chara_id);
                 return ValueTask.CompletedTask;

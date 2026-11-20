@@ -84,6 +84,13 @@ public partial class SendGameStatusPlugin : IPlugin
             EndpointPattern.Wildcard("/umamusume/single_mode*/start"),
             ObserveStart);
 
+        // 正常结束：finish 端点收口完整局包（game{id}.zip）。推迟到这里是为了等
+        // SkillTips 的技能建议交接文件写完；EventLogger 的 finish 分析器（priority -1）
+        // 也已先封存本局连续事件快照。
+        RegisterAnalyzer<SingleModeFinishResponse>(
+            EndpointPattern.Wildcard("/umamusume/single_mode*/finish"),
+            AnalyzeFinish);
+
         // 事件选项数观察：请求侧没有选项数，只有响应侧的
         // unchecked_event_array[].event_contents_info.choice_array.Length 能区分
         // 「玩家选了第 0 项」与「仅一个选项、客户端自动确认」。
@@ -134,6 +141,27 @@ public partial class SendGameStatusPlugin : IPlugin
         GamePackBoundary.ObserveGame(charaInfo.single_mode_chara_id);
         ActionLog.ObserveGame(charaInfo.single_mode_chara_id);
         LoadLog.ObserveGame(charaInfo.single_mode_chara_id);
+        return ValueTask.CompletedTask;
+    }
+
+    /// <summary>
+    /// 正常结束收口：finish 端点打完整局包。
+    /// 打包时收集回合帧、终局帧、ai-decision、EventLogger 连续事件快照与
+    /// SkillTips 技能建议交接文件；归档成功才清理散帧。
+    /// </summary>
+    static ValueTask AnalyzeFinish(SingleModeFinishResponse response)
+    {
+        var chara = response.data?.single_mode_finish_common?.chara_info;
+        var charaId = chara?.single_mode_chara_id ?? GamePackBoundary.ActiveGameId;
+        if (charaId <= 0)
+            return ValueTask.CompletedTask;
+
+        GamePackBoundary.ObserveGame(charaId);
+        var loads = LoadLog.Snapshot(charaId);
+        var turn = chara is null ? 77 : Math.Max(0, chara.turn - 1);
+        var review = GamePack.BuildReview(charaId, turn, loads, complete: true, GamePack.ReasonNormalEnd);
+        if (GamePack.PackGame(charaId, complete: true, GamePack.ReasonNormalEnd, loads, review))
+            GamePack.CleanupFrames(charaId);
         return ValueTask.CompletedTask;
     }
 
