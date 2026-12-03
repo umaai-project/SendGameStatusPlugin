@@ -59,6 +59,15 @@ namespace SendGameStatusPlugin
         public int skillPt;//技能点
         public int skillScore;//已买技能的分数
         public int totalHints; // 总共Hint等级
+
+        /// <summary>
+        /// 本帧可购技能的 Hint 等级表：skillId → hintLevel（0 = 未打折，1–5 = 协议
+        /// <c>skill_tips_array</c> 原值）。集合口径与 SkillTipsResponseAnalyzer 的购买候选一致：
+        /// tips 按 (group_id, rarity) 展开、天赋技能、同组普通上位链、已解除技能重建，
+        /// 过滤已学 / Rate ≤ 0 / 无价格。Database 未就绪时为 null，不输出。
+        /// </summary>
+        public Dictionary<int, int>? skillHints;
+
         public int[] trainLevelCount;
         /// <summary>
         /// 本回合各训练指令的游戏侧数值，key 为指令 id（101–106 / 601–605 / 5101–5105 等，
@@ -345,6 +354,8 @@ namespace SendGameStatusPlugin
             // 总 Hint 等级：skill_tips_array 每项 level 之和。字段缺失时记 0。
             totalHints = (@event.data.chara_info.skill_tips_array ?? []).Sum(tip => tip.level);
 
+            skillHints = BuildSkillHints(@event.data.chara_info);
+
             skillScore = 0;
             cardId = new int[6];
 
@@ -569,6 +580,71 @@ namespace SendGameStatusPlugin
                     story = known;
                 break;
             }
+        }
+
+        /// <summary>
+        /// 按 URA 现有口径推导「可购技能 → hint 等级」：tips 展开、天赋技能、同组普通上位链、
+        /// 已解除技能重建。未打折技能（不在 tips 里）记 0；已学、Rate ≤ 0、无价格的技能不列。
+        /// 协议本身没有商店列表，这是与 SkillTipsResponseAnalyzer 对齐的推导集合。
+        /// </summary>
+        static Dictionary<int, int>? BuildSkillHints(SingleModeChara chara)
+        {
+            if (Database.Availability != DatabaseAvailability.Ready)
+                return null;
+
+            var catalog = Database.SkillCatalog;
+            var byGroup = catalog.Skills.Values.ToLookup(skill => skill.GroupId);
+            var learned = (chara.skill_array ?? []).Select(x => x.skill_id).ToHashSet();
+            var hints = new Dictionary<int, int>();
+
+            void Add(SkillDefinition skill, int level)
+            {
+                if (skill.Rate <= 0 || !skill.Cost.HasValue || learned.Contains(skill.Id))
+                    return;
+                // 同一技能先被天赋/解除按 0 记入时，tips 的更高等级要能覆盖；反之不降级。
+                if (hints.TryGetValue(skill.Id, out var current) && current >= level)
+                    return;
+                hints[skill.Id] = level;
+            }
+
+            // 普通技能的上位（同组 Rate 更高）在商店里预先显示，学了当前档才可买。
+            void AddWithSuperiors(SkillDefinition skill, int level)
+            {
+                Add(skill, level);
+                if (skill.Rarity >= 2)
+                    return;
+                foreach (var superior in byGroup[skill.GroupId]
+                             .Where(x => x.Rarity < 2 && x.Rate >= skill.Rate))
+                    Add(superior, level);
+            }
+
+            // tips 只标了 (group_id, rarity)：同组同稀有度共享同一 hint 等级，展开成具体技能 id。
+            foreach (var tip in chara.skill_tips_array ?? [])
+            {
+                foreach (var skill in byGroup[tip.group_id].Where(x => x.Rarity == tip.rarity))
+                    AddWithSuperiors(skill, tip.level);
+            }
+
+            // 天赋技能与 hint 无关：没有 tips 项时按 0 计。
+            foreach (var talent in catalog.Data.Talents)
+            {
+                if (talent.CardId != chara.card_id || talent.Rank > chara.talent_level)
+                    continue;
+                if (catalog.Skills.TryGetValue(talent.SkillId, out var skill))
+                    AddWithSuperiors(skill, 0);
+            }
+
+            // 已解除技能会让商店重现同组评价最低的非负技能。
+            foreach (var id in chara.disable_skill_id_array ?? [])
+            {
+                if (!catalog.Skills.TryGetValue(id, out var disabled))
+                    continue;
+                foreach (var skill in byGroup[disabled.GroupId]
+                             .Where(x => x.Grade >= 0).OrderBy(x => x.Grade).Take(1))
+                    Add(skill, 0);
+            }
+
+            return hints.Count == 0 ? null : hints;
         }
 
         public void doSend()
